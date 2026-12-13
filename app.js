@@ -1,6 +1,6 @@
 'use strict';
 
-const APP_VERSION = '1.7.4';
+const APP_VERSION = '1.7.5';
 const MQTT_URLS = [
   { name: 'HiveMQ', url: 'wss://broker.hivemq.com:8884/mqtt' },
   { name: 'EMQX', url: 'wss://broker.emqx.io:8084/mqtt' }
@@ -548,6 +548,36 @@ function mergeEntityArray(localList = [], remoteList = []) {
   return Array.from(map.values());
 }
 
+function reconcileRecoveredUsers(data) {
+  if (!data?.users || !data?.records) return false;
+  const now = new Date().toISOString();
+  let changed = false;
+  for (const placeholder of data.users) {
+    if (!String(placeholder.id || '').startsWith('usr_recover_') || placeholder.deletedAt) continue;
+    const replacement = data.users.find((user) =>
+      user.id !== placeholder.id &&
+      !user.deletedAt &&
+      user.status !== 'disabled' &&
+      user.role === placeholder.role &&
+      user.name === placeholder.name &&
+      String(user.phone || '').trim()
+    );
+    if (!replacement) continue;
+    for (const record of data.records) {
+      if (record.hostId === placeholder.id) {
+        record.hostId = replacement.id;
+        record.updatedAt = now;
+      }
+    }
+    placeholder.status = 'disabled';
+    placeholder.deletedAt = now;
+    placeholder.updatedAt = now;
+    if (app.session?.userId === placeholder.id) app.session.userId = replacement.id;
+    changed = true;
+  }
+  return changed;
+}
+
 function mergeStates(local, remote) {
   if (!local) return { data: normalizeState(remote), merged: true };
   if (!remote) return { data: local, merged: false };
@@ -555,18 +585,19 @@ function mergeStates(local, remote) {
   remote = normalizeState(remote);
   const users = mergeEntityArray(local.users, remote.users);
   const records = mergeEntityArray(local.records, remote.records);
-  const usersChanged = JSON.stringify(users) !== JSON.stringify(remote.users);
-  const recordsChanged = JSON.stringify(records) !== JSON.stringify(remote.records);
   const localMetaNewer = Date.parse(local.meta.updatedAt || 0) > Date.parse(remote.meta.updatedAt || 0);
   const merged = jsonClone(remote);
   merged.users = users;
   merged.records = records;
+  const recoveryChanged = reconcileRecoveredUsers(merged);
+  const usersChanged = JSON.stringify(merged.users) !== JSON.stringify(remote.users);
+  const recordsChanged = JSON.stringify(merged.records) !== JSON.stringify(remote.records);
   if (localMetaNewer) {
     merged.rooms = local.rooms;
     merged.fields = local.fields;
     if (local.meta.teamName) merged.meta.teamName = local.meta.teamName;
   }
-  const changed = usersChanged || recordsChanged || localMetaNewer;
+  const changed = usersChanged || recordsChanged || localMetaNewer || recoveryChanged;
   if (changed) {
     merged.meta.revision = Math.max(Number(local.meta.revision) || 0, Number(remote.meta.revision) || 0) + 1;
     merged.meta.updatedAt = new Date().toISOString();
