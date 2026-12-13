@@ -1,9 +1,9 @@
-const VERSION = 'live-stats-v1.7.5';
+const VERSION = 'live-stats-v1.7.5-r2';
 const ASSETS = [
   './',
   './index.html',
   './styles.css',
-  './app.js',
+  './app.js?v=1.7.5',
   './manifest.webmanifest',
   './vendor/mqtt.min.js',
   './vendor/qrcode.min.js',
