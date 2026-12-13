@@ -1,7 +1,10 @@
 'use strict';
 
-const APP_VERSION = '1.7.2';
-const MQTT_URL = 'wss://broker.hivemq.com:8884/mqtt';
+const APP_VERSION = '1.7.4';
+const MQTT_URLS = [
+  { name: 'HiveMQ', url: 'wss://broker.hivemq.com:8884/mqtt' },
+  { name: 'EMQX', url: 'wss://broker.emqx.io:8084/mqtt' }
+];
 const SALES_AUDIENCE_SYNC_URL = 'https://linyiwu-myapp.expo.app/api/v1/live-audience/sync';
 const STORAGE = {
   state: 'liveStats.state.v1',
@@ -58,7 +61,9 @@ const app = {
   deferredPrompt: null,
   joinCode: '',
   authMode: 'create',
-  mqttClient: null,
+  mqttClients: [],
+  syncSeedTimers: [],
+  remoteApplyChain: Promise.resolve(),
   syncTopic: '',
   stateKey: null,
   salesAudience: {
@@ -586,7 +591,8 @@ function setSyncStatus(status, message) {
 }
 
 async function publishState() {
-  if (!app.mqttClient?.connected || !app.stateKey || !app.data) return false;
+  const clients = (app.mqttClients || []).filter((client) => client?.connected);
+  if (!clients.length || !app.stateKey || !app.data) return false;
   try {
     const encrypted = await encryptState(app.data, app.stateKey);
     const envelope = {
@@ -595,9 +601,12 @@ async function publishState() {
       writer: resolveUser()?.id || 'device',
       data: encrypted
     };
-    await new Promise((resolve, reject) => {
-      app.mqttClient.publish(app.syncTopic, JSON.stringify(envelope), { qos: 1, retain: true }, (error) => error ? reject(error) : resolve());
-    });
+    const results = await Promise.allSettled(clients.map((client) => new Promise((resolve, reject) => {
+      client.publish(app.syncTopic, JSON.stringify(envelope), { qos: 1, retain: true }, (error) => error ? reject(error) : resolve());
+    })));
+    if (!results.some((result) => result.status === 'fulfilled')) {
+      throw results.find((result) => result.status === 'rejected')?.reason || new Error('没有可用的同步连接');
+    }
     saveLocalState({ dirty: false });
     setSyncStatus('synced', '已同步');
     return true;
@@ -646,50 +655,68 @@ async function initSync() {
     setSyncStatus('error', '初始化同步失败');
     return;
   }
-  if (app.mqttClient) {
-    app.mqttClient.end(true);
-    app.mqttClient = null;
+  for (const timer of app.syncSeedTimers || []) clearTimeout(timer);
+  app.syncSeedTimers = [];
+  for (const client of app.mqttClients || []) {
+    try { client.end(true); } catch (error) {}
   }
+  app.mqttClients = [];
   if (typeof mqtt === 'undefined') {
     setSyncStatus('error', '同步组件未加载');
     return;
   }
   setSyncStatus(navigator.onLine ? 'connecting' : 'offline', navigator.onLine ? '正在连接云同步…' : '离线使用');
   const clientId = 'lsp_web_' + uid('').replace(/[^a-zA-Z0-9]/g, '').slice(0, 22);
-  const client = mqtt.connect(MQTT_URL, {
-    clientId,
-    clean: true,
-    keepalive: 30,
-    reconnectPeriod: 3500,
-    connectTimeout: 12000
-  });
-  app.mqttClient = client;
-  client.on('connect', () => {
-    setSyncStatus('connecting', '正在读取团队数据…');
-    client.subscribe(app.syncTopic, { qos: 1 }, (error) => {
-      if (error) {
-        setSyncStatus('error', '订阅同步失败');
-        return;
-      }
-      setTimeout(() => {
-        if (app.dirty || !app.data) publishState(); else setSyncStatus('synced', '已同步');
-      }, 900);
+  const anyConnected = () => app.mqttClients.some((client) => client?.connected);
+  app.mqttClients = MQTT_URLS.map((broker) => {
+    const client = mqtt.connect(broker.url, {
+      clientId,
+      clean: true,
+      keepalive: 30,
+      reconnectPeriod: 3500,
+      connectTimeout: 12000
     });
-  });
-  client.on('message', (_topic, payload) => {
-    try {
-      const envelope = JSON.parse(payload.toString());
-      applyRemoteEnvelope(envelope);
-    } catch (error) {
-      console.warn('消息内容无效', error);
-    }
-  });
-  client.on('reconnect', () => setSyncStatus('connecting', '正在重新连接…'));
-  client.on('close', () => setSyncStatus(navigator.onLine ? 'offline' : 'offline', navigator.onLine ? '连接中断，正在重试' : '离线使用'));
-  client.on('offline', () => setSyncStatus('offline', '离线使用'));
-  client.on('error', (error) => {
-    console.warn('MQTT error', error);
-    setSyncStatus('error', '云同步暂不可用');
+    client._brokerName = broker.name;
+    client._remoteSeen = false;
+    client.on('connect', () => {
+      setSyncStatus('connecting', '正在读取团队数据…');
+      client.subscribe(app.syncTopic, { qos: 1 }, (error) => {
+        if (error) {
+          console.warn(broker.name + ' 订阅失败', error);
+          return;
+        }
+        const timer = setTimeout(() => {
+          if (!client.connected) return;
+          if (app.data && (app.dirty || !client._remoteSeen || !anyConnected())) publishState();
+        }, 1800);
+        app.syncSeedTimers.push(timer);
+      });
+    });
+    client.on('message', (_topic, payload) => {
+      try {
+        const envelope = JSON.parse(payload.toString());
+        client._remoteSeen = true;
+        app.remoteApplyChain = (app.remoteApplyChain || Promise.resolve())
+          .then(() => applyRemoteEnvelope(envelope))
+          .catch((error) => console.warn('同步消息处理失败', error));
+      } catch (error) {
+        console.warn('消息内容无效', error);
+      }
+    });
+    client.on('reconnect', () => {
+      if (!anyConnected()) setSyncStatus('connecting', '正在连接主备同步通道…');
+    });
+    client.on('close', () => {
+      if (!anyConnected()) setSyncStatus('offline', navigator.onLine ? '连接中断，正在重试' : '离线使用');
+    });
+    client.on('offline', () => {
+      if (!anyConnected()) setSyncStatus('offline', '离线使用');
+    });
+    client.on('error', (error) => {
+      console.warn(broker.name + ' MQTT error', error);
+      if (!anyConnected()) setSyncStatus('error', '云同步暂不可用');
+    });
+    return client;
   });
 }
 
@@ -935,8 +962,9 @@ function renderSyncWait() {
     '<div style="margin-top:22px">' + renderSyncBadge() + '</div>' +
     '<div class="btn-row" style="margin-top:24px">' +
       '<button class="btn btn-soft" data-action="retry-sync">重试同步</button>' +
+      '<button class="btn btn-soft" data-action="import-data">导入备份恢复</button>' +
       '<button class="btn btn-ghost" data-action="leave-team">退出团队</button>' +
-    '</div>' +
+    '</div><input id="import-file" type="file" accept="application/json,.json" style="display:none" />' +
   '</div></main>';
 }
 
@@ -2093,8 +2121,10 @@ async function leaveTeam() {
     confirmText: '退出团队',
     danger: true,
     onConfirm: async () => {
-      if (app.mqttClient) app.mqttClient.end(true);
-      app.mqttClient = null;
+      for (const client of app.mqttClients || []) {
+        try { client.end(true); } catch (error) {}
+      }
+      app.mqttClients = [];
       app.teamCode = '';
       app.data = null;
       app.session = null;
@@ -2139,7 +2169,7 @@ document.addEventListener('click', async (event) => {
     }
     if (action === 'check-update') { await checkVersion(); return; }
     if (action === 'sync-now') {
-      if (app.mqttClient?.connected) {
+      if (app.mqttClients.some((client) => client?.connected)) {
         if (app.dirty) await publishState(); else toast('当前数据已是最新', 'success');
       } else {
         await initSync();
@@ -2351,7 +2381,7 @@ async function boot() {
   const hash = location.hash.startsWith('#') ? location.hash.slice(1) : location.hash;
   const hashParams = new URLSearchParams(hash);
   const joinCode = hashParams.get('join');
-  const salesSync = hashParams.get('salesSync');
+  const salesSync = hashParams.get('salesSync') || query.get('salesSync');
   if (joinCode) {
     const normalized = joinCode.trim().toUpperCase();
     if (app.teamCode !== normalized) {
@@ -2374,9 +2404,13 @@ async function boot() {
       lastMessage: '等待自动同步'
     };
     persistSalesAudienceState();
+    toast('销售看板同步已配置，正在同步…', 'success');
   }
   if (joinCode || salesSync) {
-    history.replaceState(null, '', location.pathname + (location.search || ''));
+    const clean = new URLSearchParams(location.search);
+    clean.delete('salesSync');
+    const cleanSearch = clean.toString();
+    history.replaceState(null, '', location.pathname + (cleanSearch ? '?' + cleanSearch : ''));
   }
   app.initialized = true;
   render();
@@ -2385,6 +2419,9 @@ async function boot() {
   if (app.teamCode) {
     setTimeout(() => queueSalesAudienceSync(1200), 2500);
     setInterval(() => queueSalesAudienceSync(0), 5 * 60 * 1000);
+    if (salesSync) {
+      setTimeout(() => syncSalesAudience({ manual: true }), 3000);
+    }
   }
   if (pendingAddRecord && resolveUser()) {
     setTab('home');

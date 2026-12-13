@@ -1,4 +1,4 @@
-const VERSION = 'live-stats-v1.7.2';
+const VERSION = 'live-stats-v1.7.4';
 const ASSETS = [
   './',
   './index.html',
